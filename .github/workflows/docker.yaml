@@ -1,4 +1,3 @@
-
 name: Docker
 
 on:
@@ -10,6 +9,7 @@ on:
 
 permissions:
   contents: read
+  actions: write          # 新增：删除 run 需要
 
 concurrency:
   group: docker-sync
@@ -17,8 +17,6 @@ concurrency:
 
 env:
   REGISTRY: registry.cn-hangzhou.aliyuncs.com
-  # 需要同步的镜像平台(os/arch)。只列真实平台, 可自动剔除 provenance/attestation
-  # (platform=unknown/unknown, config 为 application/vnd.oci.empty.v1+json, ACR 个人版会 denied)
   SYNC_PLATFORMS: linux/amd64,linux/arm64,linux/arm
 
 jobs:
@@ -36,7 +34,7 @@ jobs:
           set -euo pipefail
           CRANE_VERSION="v0.19.1"
           curl -fsSL -o crane.tar.gz \
-            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
+            "https://github.com/google/go-containerregistry/releases/内部工具/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
           tar -xzf crane.tar.gz crane
           sudo install -m 0755 crane /usr/local/bin/crane
           crane version
@@ -73,18 +71,16 @@ jobs:
 
             echo "::group::${src} -> ${dest}"
 
-            # 目标 tag 形如 repo:tag，拆出 repo 用于生成临时 tag
             dest_repo="${dest%:*}"
             dest_tag="${dest##*:}"
 
             tmp_refs=()
             for p in "${PLATFORMS[@]}"; do
-              p="$(echo "$p" | xargs)"   # 去空格
+              p="$(echo "$p" | xargs)"
               [[ -z "$p" ]] && continue
-              suffix="${p//\//-}"        # linux/amd64 -> linux-amd64
+              suffix="${p//\//-}"
               tmp_tag="${dest_repo}:${dest_tag}-${suffix}"
 
-              # 该源镜像可能不含此平台，失败则跳过
               if crane copy "${src}" "${tmp_tag}" --platform="${p}"; then
                 tmp_refs+=("${tmp_tag}")
               else
@@ -97,12 +93,15 @@ jobs:
               exit 1
             fi
 
-            # 单平台直接打最终 tag；多平台组装成 index
             if [[ ${#tmp_refs[@]} -eq 1 ]]; then
               crane tag "${tmp_refs[0]}" "${dest_tag}"
             else
-              crane index append --tag "${dest}" \
-                $(printf -- '--manifest %s ' "${tmp_refs[@]}")
+              # 用数组构造重复的 -m 参数，避免 word-splitting
+              index_args=()
+              for r in "${tmp_refs[@]}"; do
+                index_args+=(-m "${r}")
+              done
+              crane index append -t "${dest}" "${index_args[@]}"
             fi
 
             echo "::endgroup::"
@@ -127,6 +126,8 @@ jobs:
             "${MM_NOTIFY_URL}"
 
       - name: Delete old runs
+        if: ${{ always() }}
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -134,11 +135,13 @@ jobs:
           REPO="${{ github.repository }}"
           KEEP_DAYS=3
 
-          # 列出所有 run，按创建时间过滤
-          gh api "repos/${REPO}/actions/runs?per_page=100" \
-            --paginate --jq ".workflow_runs[] | select(.created_at < (now - ${KEEP_DAYS}*86400 | todate)) | .id" \
+          cutoff="$(date -u -d "-${KEEP_DAYS} days" +%Y-%m-%dT%H:%M:%SZ)"
 
-          | while read -r id; do
-              echo "Deleting run ${id}"
-              gh api -X DELETE "repos/${REPO}/actions/runs/${id}"
-            done
+          # 注意：管道必须紧跟 --jq 那一行，中间不能有空行
+          gh api "repos/${REPO}/actions/runs?per_page=100" --paginate \
+            --jq ".workflow_runs[] | select(.created_at < \"${cutoff}\") | .id" \
+
+            | while read -r id; do
+                echo "Deleting run ${id}"
+                gh api -X DELETE "repos/${REPO}/actions/runs/${id}" || true
+              done
