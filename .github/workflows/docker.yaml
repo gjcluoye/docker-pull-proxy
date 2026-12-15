@@ -133,23 +133,9 @@ jobs:
       - name: Delete old runs
         if: ${{ always() }}
         continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          REPO="${{ github.repository }}"
-          KEEP_DAYS=3
-
-          cutoff_epoch=$(date -u -d "-${KEEP_DAYS} days" +%s)
-
-          gh api "repos/${REPO}/actions/runs?per_page=100" --paginate \
-            --jq '.workflow_runs[] | "\(.id) \(.created_at)"' \
-
-          | while read -r id created_at; do
-              [[ -z "${id:-}" ]] && continue
-              run_epoch=$(date -u -d "${created_at}" +%s)
-              if (( run_epoch < cutoff_epoch )); then
-                echo "Deleting run ${id} (${created_at})"
-                gh api -X DELETE "repos/${REPO}/actions/runs/${id}" || true
-              fi
-            done
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          retain_days: 3
+          keep_minimum_runs: 5
