@@ -1,0 +1,127 @@
+
+name: Docker
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 18 */2 * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-sync
+  cancel-in-progress: false
+
+env:
+  REGISTRY: registry.cn-hangzhou.aliyuncs.com
+  # 需要同步的镜像平台(os/arch)。只列真实平台, 可自动剔除 provenance/attestation
+  # (platform=unknown/unknown, config 为 application/vnd.oci.empty.v1+json, ACR 个人版会 denied)
+  SYNC_PLATFORMS: linux/amd64,linux/arm64,linux/arm
+
+jobs:
+  sync:
+    name: Sync images
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Install crane
+        run: |
+          set -euo pipefail
+          CRANE_VERSION="v0.19.1"
+          curl -fsSL -o crane.tar.gz \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
+          tar -xzf crane.tar.gz crane
+          sudo install -m 0755 crane /usr/local/bin/crane
+          crane version
+
+      - name: Sync images
+        env:
+          ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
+          ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${ALIYUN_REGISTRY_USER}" || -z "${ALIYUN_REGISTRY_PASSWORD}" ]]; then
+            echo "::error::Missing ALIYUN_REGISTRY_USER or ALIYUN_REGISTRY_PASSWORD secret"
+            exit 1
+          fi
+
+          echo "${ALIYUN_REGISTRY_PASSWORD}" | crane auth login "${REGISTRY}" \
+            --username "${ALIYUN_REGISTRY_USER}" --password-stdin
+
+          IFS=',' read -r -a PLATFORMS <<< "${SYNC_PLATFORMS}"
+
+          line=0
+          while IFS= read -r raw || [[ -n "${raw}" ]]; do
+            line=$((line + 1))
+            raw="${raw#"${raw%%[![:space:]]*}"}"
+            raw="${raw%"${raw##*[![:space:]]}"}"
+            [[ -z "${raw}" || "${raw}" == \#* ]] && continue
+
+            read -r src dest extra <<< "${raw}"
+            if [[ -z "${src:-}" || -z "${dest:-}" || -n "${extra:-}" ]]; then
+              echo "::error::Invalid trigger.txt entry on line ${line}: expected '<source> <destination>'"
+              exit 1
+            fi
+
+            echo "::group::${src} -> ${dest}"
+
+            # 目标 tag 形如 repo:tag，拆出 repo 用于生成临时 tag
+            dest_repo="${dest%:*}"
+            dest_tag="${dest##*:}"
+
+            tmp_refs=()
+            for p in "${PLATFORMS[@]}"; do
+              p="$(echo "$p" | xargs)"   # 去空格
+              [[ -z "$p" ]] && continue
+              suffix="${p//\//-}"        # linux/amd64 -> linux-amd64
+              tmp_tag="${dest_repo}:${dest_tag}-${suffix}"
+
+              # 该源镜像可能不含此平台，失败则跳过
+              if crane copy "${src}" "${tmp_tag}" --platform="${p}"; then
+                tmp_refs+=("${tmp_tag}")
+              else
+                echo "::warning::platform ${p} not available for ${src}, skipped"
+              fi
+            done
+
+            if [[ ${#tmp_refs[@]} -eq 0 ]]; then
+              echo "::error::no platform copied for ${src}"
+              exit 1
+            fi
+
+            # 单平台直接打最终 tag；多平台组装成 index
+            if [[ ${#tmp_refs[@]} -eq 1 ]]; then
+              crane tag "${tmp_refs[0]}" "${dest_tag}"
+            else
+              crane index append --tag "${dest}" \
+                $(printf -- '--manifest %s ' "${tmp_refs[@]}")
+            fi
+
+            echo "::endgroup::"
+          done < trigger.txt
+
+      - name: Notify
+        if: ${{ always() }}
+        env:
+          MM_NOTIFY_URL: ${{ secrets.MM_NOTIFY_URL }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MM_NOTIFY_URL}" ]]; then
+            echo "MM_NOTIFY_URL is not set"
+            exit 0
+          fi
+          data="$(cat trigger.txt)"
+          payload="$(jq -n --arg content "同步任务${JOB_STATUS}：\n${data}" '{msgtype:"text",text:{content:$content}}')"
+          curl --fail --show-error --silent \
+            --header "Content-Type: application/json" \
+            --data "${payload}" \
+            "${MM_NOTIFY_URL}"
