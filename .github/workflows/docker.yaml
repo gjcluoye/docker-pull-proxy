@@ -125,3 +125,20 @@ jobs:
             --header "Content-Type: application/json" \
             --data "${payload}" \
             "${MM_NOTIFY_URL}"
+
+      - name: Delete old runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          KEEP_DAYS=3
+
+          # 列出所有 run，按创建时间过滤
+          gh api "repos/${REPO}/actions/runs?per_page=100" \
+            --paginate --jq ".workflow_runs[] | select(.created_at < (now - ${KEEP_DAYS}*86400 | todate)) | .id" \
+
+          | while read -r id; do
+              echo "Deleting run ${id}"
+              gh api -X DELETE "repos/${REPO}/actions/runs/${id}"
+            done
